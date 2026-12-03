@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- sw.js must be served from this folder or a parent one. -->
+<title>Loading…</title>
+<link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>
+  :root { --bg: #f6f6f4; --fg: #1d1d1b; --muted: #6b6b66; --track: #e2e2dd; --bar: #2f6fdf; --error: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --fg: #ececea; --muted: #9a9a94; --track: #2c2c2a; --bar: #6c9cf0; --error: #f2b8b5; }
+  }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid; place-items: center; background: var(--bg); color: var(--fg);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { width: min(420px, calc(100% - 32px)); }
+  #status { font-weight: 600; }
+  #detail { color: var(--muted); font-size: 13px; min-height: 20px; font-variant-numeric: tabular-nums; }
+  .track { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin: 12px 0 8px; }
+  .bar { height: 100%; width: 0; background: var(--bar); transition: width .15s; }
+  .track[hidden] { display: none; }
+  .error #status { color: var(--error); }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+  iframe.app { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+  button { margin-top: 12px; font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--muted);
+    background: transparent; color: inherit; cursor: pointer; }
+  #setup h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; }
+  #setup p { margin: 0; color: var(--muted); }
+  .field { display: flex; gap: 8px; margin-top: 16px; }
+  .field input { flex: 1; min-width: 0; font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--muted);
+    background: transparent; color: inherit; }
+  .field button { margin-top: 0; }
+  .error .field input { border-color: var(--error); }
+</style>
+</head>
+<body>
+<main>
+  <form id="setup" hidden novalidate>
+    <h1>Zip Bundle</h1>
+    <p>Runs a web app straight from its .zip archive: nothing is unpacked on the server, and the browser
+      reads only the bytes it needs and keeps them for the next start.</p>
+    <div class="field">
+      <input id="archive" type="url" placeholder="https://example.com/app.zip" autocomplete="off" spellcheck="false"
+        aria-label="Archive URL">
+      <button>Open</button>
+    </div>
+  </form>
+  <div id="status">Starting…</div>
+  <div class="track" hidden><div class="bar"></div></div>
+  <div id="detail"></div>
+</main>
+<script type="module">
+const $status = document.getElementById('status');
+const $detail = document.getElementById('detail');
+const $track = document.querySelector('.track');
+const $bar = document.querySelector('.bar');
+const $setup = document.getElementById('setup');
+const $archive = document.getElementById('archive');
+
+// The archive to run comes from ?zip=<url> in this page's own URL; without it the page asks for
+// one. The URL may be relative, absolute or on another origin. A remote origin must serve the
+// archive with CORS, expose ETag, Last-Modified, Content-Range and Content-Length, and honour
+// range requests (otherwise it is downloaded whole).
+const ZIP_PARAM = 'zip';
+const PAGE_PARAM = 'zip-bundle-page';
+const RESET_PARAM = 'zip-bundle-reset';
+const OWN_PARAMS = [ZIP_PARAM, PAGE_PARAM, RESET_PARAM];
+const API = 2;  // must match sw.js
+
+// An archive address (relative or absolute) as an absolute http(s) URL, or null if it is empty or
+// not such a URL.
+function archiveUrl(value) {
+  if (!value.trim()) return null;
+  try {
+    const url = new URL(value.trim(), location.href);
+    return /^https?:$/.test(url.protocol) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+const zipParam = new URLSearchParams(location.search).get(ZIP_PARAM) || '';
+const zipUrl = archiveUrl(zipParam);
+const zipIsLocal = !!zipUrl && new URL(zipUrl).origin === location.origin;
+
+function show(status, detail = '') {
+  $status.textContent = status;
+  $detail.textContent = detail;
+}
+
+function progress(done, total) {
+  $track.hidden = false;
+  $bar.style.width = total ? `${Math.min(100, done / total * 100)}%` : '0';
+  $detail.textContent = total ? `${mb(done)} of ${mb(total)} MB` : `${mb(done)} MB`;
+}
+
+const mb = n => (n / 1048576).toFixed(n < 10485760 ? 1 : 0);
+
+function call(worker, message) {
+  return new Promise((resolve, reject) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = e => e.data.ok ? resolve(e.data.result) : reject(new Error(e.data.error));
+    worker.postMessage(message, [channel.port2]);
+  });
+}
+
+class VersionChanged extends Error {}
+
+// The worker's protocol version, or null if it does not answer the handshake (an older worker).
+async function hello(worker) {
+  try {
+    const result = await Promise.race([
+      call(worker, { type: 'hello' }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000)),
+    ]);
+    return result?.api ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// Waits for a worker that speaks the current protocol after an update (a newly installed worker
+// activates and claims this page by itself), giving up after a while.
+async function waitForWorker() {
+  const deadline = Date.now() + 15000;
+  for (;;) {
+    const registration = await navigator.serviceWorker.getRegistration();
+    const worker = registration?.active;
+    if (worker && (await hello(worker)) === API) return worker;
+    if (Date.now() > deadline) return null;
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
+}
+
+// Downloads bytes [0, info.want) of the archive into OPFS, where the service worker reads them.
+async function download(info) {
+  const headers = {};
+  if (!info.rangeless) {
+    headers.Range = `bytes=0-${info.want - 1}`;
+    // If-Range is not a CORS-safelisted header, so it is only sent to this page's own origin; the
+    // validators below catch a changed archive in every case.
+    if (info.ifRange && zipIsLocal) headers['If-Range'] = info.ifRange;
+  }
+  const res = await fetch(zipUrl, { headers, cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} while downloading ${zipUrl}`);
+  if (!info.rangeless && res.status !== 206) throw new VersionChanged();
+  const etag = res.headers.get('ETag'), lastModified = res.headers.get('Last-Modified');
+  if ((etag && info.etag && etag !== info.etag) ||
+      (lastModified && info.lastModified && lastModified !== info.lastModified)) {
+    res.body.cancel();
+    throw new VersionChanged();
+  }
+
+  const total = info.rangeless ? Number(res.headers.get('Content-Length')) || 0 : info.want;
+  const root = await navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle('zipbundle', { create: true });
+  const file = await dir.getFileHandle(info.storeKey + '.bin', { create: true });
+  const writable = await file.createWritable();
+  let done = 0;
+  progress(0, total);
+  await res.body
+    .pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        done += chunk.byteLength;
+        progress(done, total);
+        controller.enqueue(chunk);
+      },
+    }))
+    .pipeTo(writable);
+}
+
+async function start() {
+  if (!('serviceWorker' in navigator)) throw new Error('This browser does not support service workers.');
+  if (!isSecureContext) throw new Error('This page must be opened over HTTPS (or from localhost).');
+
+  show('Starting…');
+  await navigator.serviceWorker.register('sw.js', { scope: './' });
+  let worker = (await navigator.serviceWorker.ready).active;
+  // A worker left over from an older deploy understands a different protocol: update it and wait
+  // for the new one to take over (sw.js calls skipWaiting and claims the clients).
+  if ((await hello(worker)) !== API) {
+    show('Updating…');
+    await navigator.serviceWorker.getRegistration().then(r => r?.update()).catch(() => {});
+    worker = await waitForWorker();
+    if (!worker) throw new Error('The service worker on this site is out of date. Reload the page.');
+  }
+
+  show('Reading archive…');
+  let info = await call(worker, { type: 'mount', zip: zipUrl });
+  // The worker serves the archive under a path of its own scope, whatever the archive's origin.
+  appRoot = info.appRoot;
+
+  if (info.want > info.have) {
+    navigator.storage.persist?.().catch(() => {});
+    show(info.mode === 'full' ? 'Downloading…' : 'Preloading…');
+    try {
+      await download(info);
+    } catch (err) {
+      if (!(err instanceof VersionChanged)) throw err;
+      // A new version was uploaded in the meantime: re-read it and download again.
+      info = await call(worker, { type: 'mount', zip: zipUrl });
+      await download(info);
+    }
+    show('Preparing…');
+    info = await call(worker, { type: 'prefix-ready', zip: zipUrl });
+  }
+
+  if (!info.entry) throw new Error('The archive has no index.html and no entry page configured.');
+  // Open index.html by its folder URL, as a web server would: apps often derive their base from it.
+  const page = info.entry.replace(/(^|\/)index\.html$/, '$1');
+  entryUrl = appRoot + page.split('/').map(encodeURIComponent).join('/');
+  // A cross-origin isolated app needs COOP/COEP on the top-level page, which the hosting doesn't send
+  // for the launcher, so such apps replace the launcher instead of running in a frame.
+  if (info.frame && (!info.isolated || crossOriginIsolated)) runInFrame(appUrlFromLauncher());
+  else location.replace(appUrlFromLauncher());
+}
+
+// Frame mode: the address bar keeps the launcher's URL, so any link copied from it also works in a
+// browser that has never run the launcher. The entry page's query and hash are the launcher's own;
+// any other page of the app goes into ?zip-bundle-page=<path in the archive, with its query>.
+let appRoot = '';
+let entryUrl = '';
+
+// The app's query string: this page's own URL without the launcher's parameters.
+function appSearch() {
+  const params = new URLSearchParams(location.search);
+  for (const name of OWN_PARAMS) params.delete(name);
+  const search = params.toString();
+  return search ? `?${search}` : '';
+}
+
+// A launcher URL carrying the archive URL, the app's query, an app page and the hash. The page is
+// added already encoded (with readable slashes), so that reading it back decodes exactly once.
+function launcherHref({ zip = zipUrl, search = '', hash = '', page = null, reset = false } = {}) {
+  const params = new URLSearchParams();
+  if (zip) params.set(ZIP_PARAM, zip);
+  for (const [name, value] of new URLSearchParams(search)) {
+    if (!OWN_PARAMS.includes(name)) params.append(name, value);
+  }
+  if (reset) params.set(RESET_PARAM, '');
+  let query = params.toString();
+  if (page !== null) {
+    const encoded = encodeURIComponent(page).replace(/%2F/g, '/');
+    query = query ? `${query}&${PAGE_PARAM}=${encoded}` : `${PAGE_PARAM}=${encoded}`;
+  }
+  return `${location.origin}${location.pathname}?${query}${hash}`;
+}
+
+function appUrlFromLauncher() {
+  const page = new URLSearchParams(location.search).get(PAGE_PARAM);
+  return page === null ? entryUrl + appSearch() + location.hash : appRoot + page + location.hash;
+}
+
+function launcherUrlFromApp(href) {
+  const url = new URL(href);
+  if (!url.href.startsWith(appRoot)) return null;
+  if (url.pathname === new URL(entryUrl).pathname) return launcherHref({ search: url.search, hash: url.hash });
+  const page = url.href.slice(appRoot.length, url.href.length - url.hash.length);
+  return launcherHref({ hash: url.hash, page });
+}
+
+function runInFrame(src) {
+  const frame = document.createElement('iframe');
+  frame.className = 'app';
+  frame.allow = 'fullscreen; autoplay; clipboard-read; clipboard-write; gamepad; screen-wake-lock; '
+    + 'camera; microphone; geolocation; midi; encrypted-media; picture-in-picture; web-share; xr-spatial-tracking';
+  frame.src = src;
+  document.querySelector('main').hidden = true;
+  document.body.append(frame);
+
+  const appWindow = () => {
+    try { return frame.contentWindow.document && frame.contentWindow; } catch { return null; }  // left the origin
+  };
+  // App -> address bar. replaceState: the frame's own navigations already create the history entries.
+  const toAddressBar = () => {
+    const url = appWindow() && launcherUrlFromApp(appWindow().location.href);
+    if (url && url !== location.href) history.replaceState(history.state, '', url);
+  };
+  // Title and icons follow the app's.
+  let headSignature = '';
+  const copyHead = doc => {
+    const icons = [...doc.querySelectorAll('link[rel~="icon" i]')].map(l => [l.rel, l.href, l.type, l.sizes.value]);
+    const signature = JSON.stringify([doc.title, icons]);
+    if (signature === headSignature) return;
+    headSignature = signature;
+    if (doc.title) document.title = doc.title;
+    document.querySelectorAll('link[data-app-icon]').forEach(l => l.remove());
+    for (const [rel, href, type, sizes] of icons) {
+      const link = Object.assign(document.createElement('link'), { rel, href, type, sizes });
+      link.dataset.appIcon = '';
+      document.head.append(link);
+    }
+  };
+
+  frame.addEventListener('load', () => {
+    const win = appWindow();
+    if (!win) return;
+    toAddressBar();
+    copyHead(win.document);
+    new MutationObserver(() => copyHead(win.document))
+      .observe(win.document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['href', 'rel'] });
+    win.navigation?.addEventListener('currententrychange', toAddressBar);
+    // Pages outside the archive (other sites, other paths of this one) open in the whole tab.
+    win.navigation?.addEventListener('navigate', e => {
+      if (!e.cancelable || e.navigationType === 'traverse' || e.downloadRequest !== null || e.formData) return;
+      if (e.destination.url.startsWith(appRoot)) return;
+      e.preventDefault();
+      location.href = e.destination.url;
+    });
+    win.focus();
+  });
+
+  // Address bar -> app: the user edited the hash, or went back between such edits.
+  addEventListener('popstate', () => {
+    const target = appUrlFromLauncher();
+    const win = appWindow();
+    if (win && win.location.href !== target) win.location.replace(target);
+  });
+}
+
+// Deletes the downloaded archives and cached files of all bundles on this site (Cache Storage and
+// OPFS; DevTools has no way to browse or clear OPFS on its own) and unregisters the service worker.
+async function reset() {
+  show('Clearing downloaded data…');
+  const before = (await navigator.storage.estimate()).usage || 0;
+  const registration = await navigator.serviceWorker?.getRegistration();
+  if (registration?.active) {
+    // Let the worker drop its open archives first; a broken worker must not block the reset.
+    const timeout = new Promise(resolve => setTimeout(resolve, 3000));
+    await Promise.race([call(registration.active, { type: 'reset' }), timeout]).catch(() => {});
+  }
+  for (const name of await caches.keys()) {
+    if (name.startsWith('zipbundle:')) await caches.delete(name);
+  }
+  await (await navigator.storage.getDirectory()).removeEntry('zipbundle', { recursive: true }).catch(() => {});
+  await registration?.unregister();
+  const after = (await navigator.storage.estimate()).usage || 0;
+  show('Downloaded data cleared', `Freed ${mb(Math.max(0, before - after))} MB.`);
+  addButton(zipUrl ? 'Start the application' : 'Open an archive',
+    () => location.replace(launcherHref({ search: appSearch(), hash: location.hash })));
+}
+
+function addButton(text, onclick) {
+  let box = document.querySelector('.buttons');
+  if (!box) document.querySelector('main').append(box = Object.assign(document.createElement('div'), { className: 'buttons' }));
+  const button = document.createElement('button');
+  button.textContent = text;
+  button.onclick = onclick;
+  box.append(button);
+}
+
+// No usable ?zip=: tell what the tool does and ask for the archive's address. A value that is not
+// an http(s) URL (from ?zip=, or typed into the field) is kept there for editing, with a note.
+function askArchive(value) {
+  const rejected = !!value.trim() && !archiveUrl(value);
+  document.title = 'Zip Bundle';
+  $setup.hidden = false;
+  $archive.value = value;
+  $archive.focus();
+  document.body.classList.toggle('error', rejected);
+  show('', rejected ? 'Enter the address of a .zip archive: an http(s) URL.' : '');
+}
+
+// The form loads this page again with ?zip=; from there it starts as usual.
+$setup.addEventListener('submit', e => {
+  e.preventDefault();
+  const url = archiveUrl($archive.value);
+  if (url) location.href = launcherHref({ zip: url, search: appSearch(), hash: location.hash });
+  else askArchive($archive.value);
+});
+
+const resetRequested = new URLSearchParams(location.search).has(RESET_PARAM);
+if (!resetRequested && !zipUrl) askArchive(zipParam);
+else (resetRequested ? reset() : start()).catch(err => {
+  console.error(err);
+  document.body.classList.add('error');
+  $track.hidden = true;
+  show(resetRequested ? 'Could not clear the data' : 'Could not start the application', err.message);
+  addButton('Retry', () => location.reload());
+  if (!resetRequested) addButton('Clear downloaded data', () => location.replace(launcherHref({ reset: true })));
+});
+</script>
+</body>
+</html>

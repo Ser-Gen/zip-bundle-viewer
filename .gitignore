@@ -1,0 +1,5 @@
+# Archives the launcher runs: payload, not part of the tool
+*.zip
+
+# macOS
+.DS_Store
